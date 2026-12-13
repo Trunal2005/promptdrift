@@ -11,7 +11,7 @@ from .test import TestCase
 
 
 class ResilienceConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     max_retries: int = Field(default=0, ge=0, le=10)
     initial_backoff: float = Field(default=0.5, gt=0)
     backoff_factor: float = Field(default=2.0, ge=1.0)
@@ -24,7 +24,7 @@ class ResilienceConfig(BaseModel):
 
 class ProviderConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    type: Literal["openai", "ollama", "mock", "anthropic"]
+    type: Literal["openai", "ollama", "mock", "anthropic", "gemini"]
     model: str = "mock"
     api_key_env: str | None = None
     base_url: str | None = None
@@ -36,6 +36,7 @@ class ProviderConfig(BaseModel):
     max_backoff: float | None = None
     timeout_budget: float | None = None
     request_budget: int | None = None
+    concurrency: int | None = None
     resilience: ResilienceConfig = Field(default_factory=ResilienceConfig)
 
     @model_validator(mode="after")
@@ -54,6 +55,8 @@ class ProviderConfig(BaseModel):
             self.resilience.timeout_budget = self.timeout_budget
         if self.request_budget is not None:
             self.resilience.request_budget = self.request_budget
+        if self.concurrency is not None:
+            self.resilience.concurrency = self.concurrency
         return self
 
 

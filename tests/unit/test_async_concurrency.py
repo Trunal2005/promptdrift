@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -11,7 +12,7 @@ import pytest
 
 from promptdrift.engine.baseline import write_baseline
 from promptdrift.engine.monitor import monitor_suite
-from promptdrift.engine.runner import AtomicRequestBudget, run_suite
+from promptdrift.engine.runner import run_suite
 from promptdrift.errors import ProviderAuthError, ProviderBudgetExceededError, ProviderTimeoutError
 from promptdrift.models import Config, ProviderConfig, ResilienceConfig
 from promptdrift.models import TestCase as DriftTestCase
@@ -19,7 +20,7 @@ from promptdrift.models.config import Defaults
 from promptdrift.models.result import ModelResponse
 from promptdrift.providers.mock import MockProvider
 from promptdrift.providers.openai import OpenAIProvider
-from promptdrift.providers.resilience import ResilienceExecutor
+from promptdrift.providers.resilience import RequestBudget, ResilienceExecutor
 
 
 def test_concurrency_config_validation():
@@ -137,19 +138,16 @@ def test_resilience_executor_aexecute_timeout_budget():
 
 
 def test_atomic_request_budget():
-    async def _run():
-        budget = AtomicRequestBudget(limit=3)
+    budget = RequestBudget(limit=3)
 
-        # 3 acquires succeed
-        await budget.acquire()
-        await budget.acquire()
-        await budget.acquire()
+    # 3 consumes succeed
+    budget.consume()
+    budget.consume()
+    budget.consume()
 
-        # 4th acquire raises
-        with pytest.raises(ProviderBudgetExceededError):
-            await budget.acquire()
-
-    asyncio.run(_run())
+    # 4th consume raises
+    with pytest.raises(ProviderBudgetExceededError):
+        budget.consume()
 
 
 def test_run_suite_concurrent_execution(tmp_path):
@@ -241,3 +239,110 @@ def test_monitor_suite_concurrent_execution(tmp_path):
         for s in case.samples_detail:
             assert s.status == "PASS"
             assert s.output_hash is not None
+
+
+def test_concurrent_retries_enforce_request_budget_per_attempt(tmp_path: Path, monkeypatch):
+    """Concurrent retries must reserve budget per transport attempt and never exceed request_budget."""
+    from promptdrift.errors import ProviderBudgetExceededError, ProviderRateLimitError
+    from promptdrift.providers.resilience import RequestBudget, ResilienceExecutor
+
+    prompts = []
+    tests = []
+    for i in range(3):
+        p = tmp_path / f"p{i}.txt"
+        p.write_text(f"Prompt {i}", encoding="utf-8")
+        prompts.append(p)
+        tests.append(DriftTestCase(id=f"test-{i}", prompt=f"p{i}.txt"))
+
+    config_path = tmp_path / "promptdrift.yaml"
+    config = Config(
+        provider=ProviderConfig(
+            type="mock",
+            model="mock-model",
+            resilience=ResilienceConfig(
+                concurrency=3,
+                max_retries=2,
+                initial_backoff=0.001,
+                max_backoff=0.005,
+                request_budget=5,
+            ),
+        ),
+        tests=tests,
+        defaults=Defaults(),
+    )
+    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+
+    actual_attempts = 0
+    attempts_by_prompt: dict[str, int] = {}
+
+    class _RetryingMockProvider:
+        def __init__(self, res_cfg: ResilienceConfig, budget: RequestBudget):
+            self.executor = ResilienceExecutor(res_cfg, "mock", budget=budget)
+
+        async def acomplete(
+            self, prompt: str, *, temperature: float, max_output_tokens: int
+        ) -> ModelResponse:
+            async def _attempt(_timeout: float) -> ModelResponse:
+                nonlocal actual_attempts
+                actual_attempts += 1
+                attempts_by_prompt[prompt] = attempts_by_prompt.get(prompt, 0) + 1
+                if attempts_by_prompt[prompt] == 1:
+                    raise ProviderRateLimitError("rate limited")
+                return ModelResponse(
+                    output=prompt,
+                    input_tokens=1,
+                    output_tokens=1,
+                    latency_ms=1.0,
+                    model="mock-model",
+                    provider="mock",
+                    estimated_cost_usd=0.0,
+                )
+
+            return await self.executor.aexecute(_attempt)
+
+    monkeypatch.setattr(
+        "promptdrift.engine.runner.create_provider",
+        lambda _cfg, budget=None: _RetryingMockProvider(
+            config.provider.resilience,
+            budget
+            if budget is not None
+            else RequestBudget(config.provider.resilience.request_budget),
+        ),
+    )
+
+    with pytest.raises(ProviderBudgetExceededError):
+        run_suite(config, config_path)
+
+    assert actual_attempts == 5
+
+
+def test_public_api_concurrent_path_inside_running_event_loop(tmp_path: Path):
+    """Calling run_suite and monitor_suite from an active event loop must not raise."""
+    tests = []
+    for i in range(4):
+        p = tmp_path / f"p{i}.txt"
+        p.write_text(f"Loop prompt {i}", encoding="utf-8")
+        tests.append(DriftTestCase(id=f"test-{i}", prompt=f"p{i}.txt"))
+
+    config_path = tmp_path / "promptdrift.yaml"
+    config = Config(
+        provider=ProviderConfig(
+            type="mock",
+            model="mock-model",
+            resilience=ResilienceConfig(concurrency=4),
+        ),
+        tests=tests,
+        defaults=Defaults(),
+    )
+    config_path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")
+
+    async def _invoke_inside_loop():
+        suite_report = run_suite(config, config_path)
+        write_baseline(tmp_path / config.baseline.path, suite_report)
+        mon_report = monitor_suite(config, config_path, samples=2)
+        return suite_report, mon_report
+
+    suite_report, mon_report = asyncio.run(_invoke_inside_loop())
+    assert len(suite_report.tests) == 4
+    assert len(mon_report.tests) == 4
+    assert all(len(case.samples_detail) == 2 for case in mon_report.tests)

@@ -618,7 +618,8 @@ def baseline(
     try:
         assert primary_report is not None
         assert target_path is not None
-        if primary_report.counts["FAIL"] and not accept_regressions:
+        has_failures = any(run.status == "FAIL" for runs in runs_by_test.values() for run in runs)
+        if has_failures and not accept_regressions:
             raise BaselineError(
                 "Refusing a failing baseline. Review failures or use --accept-regressions explicitly."
             )
@@ -768,7 +769,11 @@ def doctor(
             except (TemplateError, OSError):
                 renderable = False
             checks.append({"name": f"Prompt renders: {test_case.prompt}", "passed": renderable})
-        key_env_defaults = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+        key_env_defaults = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+        }
         if loaded.provider.type in key_env_defaults:
             env = loaded.provider.api_key_env or key_env_defaults[loaded.provider.type]
             checks.append({"name": f"{env} found", "passed": bool(os.environ.get(env))})

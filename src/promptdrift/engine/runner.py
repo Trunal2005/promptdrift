@@ -12,7 +12,7 @@ from promptdrift.evaluators import evaluate_assertion
 from promptdrift.models import Config, RegressionReport, TestRun
 from promptdrift.models.result import EvaluationResult, ModelResponse
 from promptdrift.models.test import TestCase
-from promptdrift.providers import create_provider
+from promptdrift.providers import RequestBudget, create_provider
 from promptdrift.templates import render_prompt
 
 
@@ -76,33 +76,14 @@ def evaluation_status(evaluations: list[EvaluationResult]) -> str:
     return "WARN" if any(not item.passed for item in evaluations) else "PASS"
 
 
-class AtomicRequestBudget:
-    """Atomic request budget counter shared across parallel coroutines."""
-
-    def __init__(self, limit: int | None):
-        self.limit = limit
-        self.count = 0
-        self._lock = asyncio.Lock()
-
-    async def acquire(self) -> None:
-        async with self._lock:
-            if self.limit is not None and self.count >= self.limit:
-                raise ProviderBudgetExceededError(
-                    f"Planned requests exceed request budget ({self.limit})"
-                )
-            self.count += 1
-
-
 async def _async_run_suite(
     config: Config, prepared: list[tuple[TestCase, str]], provider
 ) -> list[TestRun]:
     concurrency = config.provider.resilience.concurrency
     sem = asyncio.Semaphore(concurrency)
-    budget = AtomicRequestBudget(config.provider.resilience.request_budget)
 
     async def _run_single(test: TestCase, prompt: str) -> TestRun:
         async with sem:
-            await budget.acquire()
             response = await provider.acomplete(
                 prompt,
                 temperature=config.defaults.temperature,
@@ -129,6 +110,30 @@ async def _async_run_suite(
     return list(await asyncio.gather(*tasks))
 
 
+def _execute_test(config: Config, provider, test: TestCase, prompt: str) -> TestRun:
+    response = provider.complete(
+        prompt,
+        temperature=config.defaults.temperature,
+        max_output_tokens=config.defaults.max_output_tokens,
+    )
+    evaluations = evaluate_response(test, response)
+    status = evaluation_status(evaluations)
+    return TestRun(
+        test_id=test.id,
+        provider=response.provider,
+        model=response.model,
+        input=prompt,
+        output=response.output,
+        latency_ms=response.latency_ms,
+        input_tokens=response.input_tokens,
+        output_tokens=response.output_tokens,
+        estimated_cost_usd=response.estimated_cost_usd,
+        provenance=with_response(fingerprint(config, test, prompt), response),
+        evaluations=evaluations,
+        status=status,
+    )
+
+
 def run_suite(config: Config, config_path: Path) -> RegressionReport:
     start = time.perf_counter()
     prepared = [
@@ -140,37 +145,19 @@ def run_suite(config: Config, config_path: Path) -> RegressionReport:
         raise ProviderBudgetExceededError(
             f"Planned requests ({len(prepared)}) exceed request budget ({request_budget})"
         )
-    provider = create_provider(config.provider)
+    budget = RequestBudget(request_budget) if request_budget is not None else None
+    provider = (
+        create_provider(config.provider, budget=budget)
+        if budget is not None
+        else create_provider(config.provider)
+    )
     concurrency = config.provider.resilience.concurrency
-
-    if concurrency > 1 and len(prepared) > 1:
-        runs = asyncio.run(_async_run_suite(config, prepared, provider))
+    if concurrency <= 1 or len(prepared) <= 1:
+        runs = [_execute_test(config, provider, test, prompt) for test, prompt in prepared]
     else:
-        runs: list[TestRun] = []
-        for test, prompt in prepared:
-            response = provider.complete(
-                prompt,
-                temperature=config.defaults.temperature,
-                max_output_tokens=config.defaults.max_output_tokens,
-            )
-            evaluations = evaluate_response(test, response)
-            status = evaluation_status(evaluations)
-            runs.append(
-                TestRun(
-                    test_id=test.id,
-                    provider=response.provider,
-                    model=response.model,
-                    input=prompt,
-                    output=response.output,
-                    latency_ms=response.latency_ms,
-                    input_tokens=response.input_tokens,
-                    output_tokens=response.output_tokens,
-                    estimated_cost_usd=response.estimated_cost_usd,
-                    provenance=with_response(fingerprint(config, test, prompt), response),
-                    evaluations=evaluations,
-                    status=status,
-                )
-            )
+        from promptdrift.providers.resilience import run_async_sync
+
+        runs = run_async_sync(lambda: _async_run_suite(config, prepared, provider))
     return RegressionReport(
         provider=config.provider.type,
         model=config.provider.model,

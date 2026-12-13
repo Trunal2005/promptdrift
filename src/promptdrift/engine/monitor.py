@@ -11,14 +11,15 @@ import hashlib
 from pathlib import Path
 
 from promptdrift.engine.baseline import calculate_wilson_interval, load_baseline
-from promptdrift.engine.provenance import ENVELOPE_COMPONENTS, fingerprint, with_response
-from promptdrift.engine.runner import AtomicRequestBudget, evaluate_response, evaluation_status
+from promptdrift.engine.provenance import ENVELOPE_COMPONENTS, digest, fingerprint, with_response
+from promptdrift.engine.runner import evaluate_response, evaluation_status
 from promptdrift.engine.suite import resolve_suite
 from promptdrift.errors import ConfigError, ProviderBudgetExceededError, ProviderError
 from promptdrift.models import BaselineTest, Config, TestCase
 from promptdrift.models.monitor import Diagnosis, MonitorCase, MonitorReport, SampleResult
 from promptdrift.models.provenance import Provenance
-from promptdrift.providers import create_provider
+from promptdrift.models.result import ModelResponse
+from promptdrift.providers import RequestBudget, create_provider
 from promptdrift.storage.snapshots import save_snapshot, snapshot_from_report
 from promptdrift.templates import render_prompt
 
@@ -62,6 +63,12 @@ def _diagnose(
             )
         elif before is not None and after is not None:
             for component in ENVELOPE_COMPONENTS:
+                if (
+                    component == "uncaptured"
+                    and component not in before
+                    and (after.get(component) is None or after.get(component) == digest([]))
+                ):
+                    continue
                 if before.get(component) != after.get(component):
                     changed_fields.append("prompt_changed")
                     evidence.append(
@@ -159,6 +166,71 @@ def _diagnose(
     return "stable", "All probes passed and output hashes match the baseline.", evidence
 
 
+def _probe_sample(provider, prompt: str, active: Config) -> ModelResponse | None:
+    try:
+        return provider.complete(
+            prompt,
+            temperature=active.defaults.temperature,
+            max_output_tokens=active.defaults.max_output_tokens,
+        )
+    except ProviderBudgetExceededError:
+        raise
+    except ProviderError:
+        return None
+
+
+async def _aprobe_sample(provider, prompt: str, active: Config) -> ModelResponse | None:
+    try:
+        return await provider.acomplete(
+            prompt,
+            temperature=active.defaults.temperature,
+            max_output_tokens=active.defaults.max_output_tokens,
+        )
+    except ProviderBudgetExceededError:
+        raise
+    except ProviderError:
+        return None
+
+
+async def _acollect_monitor_responses(
+    prepared: list[tuple[TestCase, str, Provenance]],
+    samples: int,
+    provider,
+    active: Config,
+) -> list[list[ModelResponse | None]]:
+    import asyncio
+
+    concurrency = active.provider.resilience.concurrency
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _bounded_probe(prompt: str) -> ModelResponse | None:
+        async with sem:
+            return await _aprobe_sample(provider, prompt, active)
+
+    flat_tasks = [_bounded_probe(prompt) for _, prompt, _ in prepared for _ in range(samples)]
+    flat_results = await asyncio.gather(*flat_tasks)
+    return [list(flat_results[i * samples : (i + 1) * samples]) for i in range(len(prepared))]
+
+
+def _collect_monitor_responses(
+    prepared: list[tuple[TestCase, str, Provenance]],
+    samples: int,
+    provider,
+    active: Config,
+) -> list[list[ModelResponse | None]]:
+    planned_requests = len(prepared) * samples
+    concurrency = active.provider.resilience.concurrency
+    if concurrency <= 1 or planned_requests <= 1:
+        return [
+            [_probe_sample(provider, prompt, active) for _ in range(samples)]
+            for _, prompt, _ in prepared
+        ]
+
+    from promptdrift.providers.resilience import run_async_sync
+
+    return run_async_sync(lambda: _acollect_monitor_responses(prepared, samples, provider, active))
+
+
 def monitor_suite(
     config: Config,
     config_path: Path,
@@ -184,37 +256,15 @@ def monitor_suite(
             f"Planned requests ({planned_requests}) exceed request budget ({request_budget})"
         )
 
-    provider = create_provider(active.provider)
-    concurrency = active.provider.resilience.concurrency
-
-    async_responses = None
-    if concurrency > 1 and len(prepared) * samples > 1:
-        import asyncio
-
-        async def _fetch_all_samples():
-            sem = asyncio.Semaphore(concurrency)
-            budget = AtomicRequestBudget(request_budget)
-
-            async def _fetch_one(prompt_str: str):
-                async with sem:
-                    await budget.acquire()
-                    try:
-                        return await provider.acomplete(
-                            prompt_str,
-                            temperature=active.defaults.temperature,
-                            max_output_tokens=active.defaults.max_output_tokens,
-                        )
-                    except ProviderError as err:
-                        return err
-
-            tasks = [_fetch_one(p) for _, p, _ in prepared for _ in range(1, samples + 1)]
-            return await asyncio.gather(*tasks)
-
-        all_res = asyncio.run(_fetch_all_samples())
-        async_responses = iter(all_res)
-
+    budget = RequestBudget(request_budget) if request_budget is not None else None
+    provider = (
+        create_provider(active.provider, budget=budget)
+        if budget is not None
+        else create_provider(active.provider)
+    )
+    all_responses = _collect_monitor_responses(prepared, samples, provider, active)
     results = []
-    for test, prompt, provenance in prepared:
+    for (test, prompt, provenance), test_responses in zip(prepared, all_responses, strict=True):
         old = baseline.tests.get(test.id)
         failures = behavioral_failures = errors = changes = warnings = 0
         signals: set[str] = set()
@@ -223,41 +273,19 @@ def monitor_suite(
         observed_metrics: dict[str, float | int | None] = {}
         observed_provenance: Provenance | None = None
         samples_detail: list[SampleResult] = []
-        for sample_index in range(1, samples + 1):
-            if async_responses is not None:
-                item = next(async_responses)
-                if isinstance(item, ProviderError):
-                    errors += 1
-                    samples_detail.append(
-                        SampleResult(
-                            index=sample_index,
-                            status="ERROR",
-                            output_hash=None,
-                            latency_ms=None,
-                            failed_assertions=[],
-                        )
+        for sample_index, response in enumerate(test_responses, start=1):
+            if response is None:
+                errors += 1
+                samples_detail.append(
+                    SampleResult(
+                        index=sample_index,
+                        status="ERROR",
+                        output_hash=None,
+                        latency_ms=None,
+                        failed_assertions=[],
                     )
-                    continue
-                response = item
-            else:
-                try:
-                    response = provider.complete(
-                        prompt,
-                        temperature=active.defaults.temperature,
-                        max_output_tokens=active.defaults.max_output_tokens,
-                    )
-                except ProviderError:
-                    errors += 1
-                    samples_detail.append(
-                        SampleResult(
-                            index=sample_index,
-                            status="ERROR",
-                            output_hash=None,
-                            latency_ms=None,
-                            failed_assertions=[],
-                        )
-                    )
-                    continue
+                )
+                continue
             evaluations = evaluate_response(test, response)
             status = evaluation_status(evaluations)
             failures += status == "FAIL"
